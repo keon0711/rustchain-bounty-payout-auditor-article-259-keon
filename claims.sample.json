@@ -1,0 +1,20 @@
+{
+  "wallets": [
+    {
+      "label": "native-wallet",
+      "miner_id": "RTC1410e82d545ce0b3ffd21ca83e2465a8f2c3a64e"
+    },
+    {
+      "label": "github-account",
+      "miner_id": "keon0711"
+    }
+  ],
+  "claims": [
+    {
+      "title": "RustChain technical article",
+      "url": "https://github.com/Scottcjn/rustchain-bounties/issues/259",
+      "expected_rtc": 15,
+      "status": "submitted"
+    }
+  ]
+}

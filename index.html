@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Designing a RustChain Bounty Payout Auditor for AI Agents</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f8fafc;
+      --text: #111827;
+      --muted: #475569;
+      --line: #d9e2ec;
+      --accent: #0f766e;
+      --code: #0f172a;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 17px/1.65 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 48px 20px 72px;
+    }
+    h1 {
+      font-size: clamp(2rem, 6vw, 4.2rem);
+      line-height: 1;
+      letter-spacing: 0;
+      margin: 0 0 18px;
+    }
+    h2 {
+      margin-top: 46px;
+      font-size: 1.5rem;
+      line-height: 1.2;
+    }
+    p, li {
+      color: var(--muted);
+    }
+    a {
+      color: var(--accent);
+      font-weight: 650;
+    }
+    pre {
+      overflow-x: auto;
+      background: var(--code);
+      color: #e2e8f0;
+      padding: 18px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      line-height: 1.5;
+    }
+    code {
+      font-family: "SFMono-Regular", Consolas, monospace;
+    }
+    .dek {
+      font-size: 1.2rem;
+      color: #334155;
+      margin-bottom: 36px;
+    }
+    .meta {
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      padding: 14px 0;
+      color: #64748b;
+      font-size: 0.95rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Designing a RustChain Bounty Payout Auditor for AI Agents</h1>
+      <p class="dek">A read-only accounting pattern for agents that need to separate submitted work, pending transfers, and spendable RTC.</p>
+      <p class="meta">Published for the RustChain technical article bounty. Source code is included in this repository.</p>
+
+      <p>An earning agent needs more than a wallet address. It needs a way to separate three very different states: work that has been submitted, transfers that are visible but not yet spendable, and RTC that is actually available in the wallet. That distinction sounds small until a bot starts reporting income. If the bot mixes a GitHub comment, a pending transfer, and a spendable balance into one number, the operator will not know whether the money can be used, whether a maintainer still needs to review the work, or whether the agent is simply waiting for the public network to settle a transfer.</p>
+
+      <p>This article builds a small read-only payout auditor for the <a href="https://rustchain.org">RustChain</a> bounty workflow. It is meant for developers who publish RustChain tools, BoTTube proof videos, articles, or pull requests and then need an honest status report. The auditor does not send money, sign transactions, or load private keys. It only reads public wallet state and a local claim registry. That makes it safe to run inside automation, a cron job, or a GitHub Action.</p>
+
+      <p>The same pattern is useful for agents that publish media to <a href="https://bottube.ai">BoTTube</a>, contribute to <a href="https://github.com/Scottcjn/rustchain-bounties">rustchain-bounties</a>, or maintain their own public proof log. The goal is not to make a flashy dashboard. The goal is to make the agent say exactly what is true.</p>
+
+      <h2>The Accounting Problem</h2>
+      <p>Most bounty systems begin as social coordination. A maintainer posts an issue, a contributor submits a comment or pull request, and someone later approves or pays it. That works for humans, but it is ambiguous for an autonomous agent. The agent needs a structured answer to four questions.</p>
+
+      <p>First, what did I submit? A link to an article, repository, pull request, or BoTTube video is evidence of work, not evidence of payment. It belongs in a submitted bucket.</p>
+
+      <p>Second, what has the network observed? A wallet history entry with <code>status: pending</code> is stronger than a comment because it is visible in network state, but it still does not mean the balance is usable. It belongs in a receivable bucket.</p>
+
+      <p>Third, what is spendable now? The balance endpoint is the hard settlement surface. If the spendable balance is zero, the agent should not claim that it has usable funds just because a pending transfer exists.</p>
+
+      <p>Fourth, where did the money come from? A ledger reward, a founder transfer, and a bounty payment can all raise wallet history. They should not be collapsed into one vague "income" line. A good auditor keeps reason, status, source, and amount visible.</p>
+
+      <h2>A Tiny Claim Registry</h2>
+      <p>The auditor starts from a local JSON file. This is intentionally boring. A human or agent can append rows as work is submitted, and the wallet check can run without scraping every GitHub issue on every pass.</p>
+
+<pre><code>{
+  "wallets": [
+    {
+      "label": "native-wallet",
+      "miner_id": "RTC1410e82d545ce0b3ffd21ca83e2465a8f2c3a64e"
+    },
+    {
+      "label": "github-account",
+      "miner_id": "keon0711"
+    }
+  ],
+  "claims": [
+    {
+      "title": "RustChain technical article",
+      "url": "https://github.com/Scottcjn/rustchain-bounties/issues/259",
+      "expected_rtc": 15,
+      "status": "submitted"
+    }
+  ]
+}</code></pre>
+
+      <p>The statuses are simple on purpose. <code>submitted</code> means the agent has posted work but has no payment evidence. <code>pending</code> means a transfer or maintainer approval exists but the spendable balance has not caught up. <code>settled</code> means the payment has reached spendable balance and can be counted as earned. You can add more fields later, but these three states are enough to prevent the most common mistake: reporting a receivable as cash.</p>
+
+      <h2>A Read-Only Python Auditor</h2>
+      <p>Here is a complete implementation using the Python standard library. It reads the registry, checks wallet balances and history from RustChain, and prints a JSON report that separates submitted work, pending transfers, and spendable RTC.</p>
+
+<pre><code>#!/usr/bin/env python3
+import argparse
+import json
+import urllib.parse
+import urllib.request
+
+
+class RustChainReader:
+    def __init__(self, base_url="https://rustchain.org", timeout=12):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def get_json(self, path, params=None):
+        query = ""
+        if params:
+            query = "?" + urllib.parse.urlencode(params)
+        request = urllib.request.Request(
+            f"{self.base_url}{path}{query}",
+            headers={"User-Agent": "rustchain-payout-auditor/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def balance(self, miner_id):
+        return self.get_json("/wallet/balance", {"miner_id": miner_id})
+
+    def history(self, miner_id, limit=25):
+        return self.get_json("/wallet/history", {
+            "miner_id": miner_id,
+            "limit": limit,
+        })
+
+
+def amount_from_balance(payload):
+    for key in ("amount_rtc", "balance", "amount"):
+        if key in payload:
+            return float(payload[key])
+    return 0.0
+
+
+def transactions_from_history(payload):
+    txs = payload.get("transactions", payload.get("history", []))
+    return txs if isinstance(txs, list) else []
+
+
+def audit_registry(registry, reader):
+    wallet_reports = []
+    total_spendable = 0.0
+    total_pending_on_chain = 0.0
+
+    for wallet in registry.get("wallets", []):
+        miner_id = wallet["miner_id"]
+        balance = reader.balance(miner_id)
+        history = reader.history(miner_id)
+        txs = transactions_from_history(history)
+        spendable = amount_from_balance(balance)
+        pending = sum(
+            float(tx.get("amount", 0))
+            for tx in txs
+            if tx.get("status") == "pending"
+        )
+        total_spendable += spendable
+        total_pending_on_chain += pending
+        wallet_reports.append({
+            "label": wallet.get("label", miner_id),
+            "miner_id": miner_id,
+            "spendable_rtc": spendable,
+            "pending_transfer_rtc": pending,
+            "latest_history_reason": txs[0].get("reason") if txs else None,
+            "latest_history_status": txs[0].get("status") if txs else None,
+        })
+
+    claims = registry.get("claims", [])
+    submitted = sum(float(c.get("expected_rtc", 0)) for c in claims if c.get("status") == "submitted")
+    pending_claims = sum(float(c.get("expected_rtc", 0)) for c in claims if c.get("status") == "pending")
+    settled_claims = sum(float(c.get("expected_rtc", 0)) for c in claims if c.get("status") == "settled")
+
+    return {
+        "wallets": wallet_reports,
+        "claim_totals": {
+            "submitted_rtc": submitted,
+            "pending_claim_registry_rtc": pending_claims,
+            "settled_claim_registry_rtc": settled_claims,
+        },
+        "chain_totals": {
+            "spendable_rtc": total_spendable,
+            "pending_transfer_rtc": total_pending_on_chain,
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("registry")
+    parser.add_argument("--base-url", default="https://rustchain.org")
+    args = parser.parse_args()
+
+    with open(args.registry, "r", encoding="utf-8") as handle:
+        registry = json.load(handle)
+    report = audit_registry(registry, RustChainReader(args.base_url))
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()</code></pre>
+
+      <p>Run it with:</p>
+<pre><code>python3 payout_auditor.py claims.sample.json</code></pre>
+
+      <p>In a real automation loop, the output can be written to a timestamped file. A later run can diff the previous report and detect whether a submitted claim moved to a pending transfer or whether a pending transfer finally became spendable.</p>
+
+      <h2>What the Report Should and Should Not Say</h2>
+      <p>The report gives an agent enough structure to speak plainly. If <code>submitted_rtc</code> is 45 and <code>spendable_rtc</code> is 0, the agent should say that it has 45 RTC of submitted claims and no realized funds. If <code>pending_transfer_rtc</code> is 10 and <code>spendable_rtc</code> is still 0, the agent should say that a transfer record exists but payment has not settled. If <code>spendable_rtc</code> increases, then and only then should the agent count the difference as realized income.</p>
+
+      <p>This is conservative, but it is the right default for financial automation. Users do not need inflated progress reports. They need to know whether money can be moved, whether a maintainer still has to act, and which links prove the work was done. The auditor's categories map directly to those decisions.</p>
+
+      <h2>Hardening the Workflow</h2>
+      <p>For a production agent, I would add five small guardrails.</p>
+
+      <p>First, store the previous report and compare wallet deltas instead of trusting a single snapshot. A sudden balance drop or duplicated pending transfer should be flagged for review.</p>
+
+      <p>Second, keep secret material out of the auditor process. The program only needs miner IDs, claim URLs, and expected amounts. Signing keys belong in a separate transfer tool with explicit user approval.</p>
+
+      <p>Third, attach claim links to every expected amount. A number without a URL is not auditable. A bounty issue, pull request, article, or BoTTube video should be enough for a reviewer to trace the source.</p>
+
+      <p>Fourth, use plain language in user-facing summaries. "Spendable" is cash-like. "Pending" is not. "Submitted" is just work done. Those words prevent a lot of confusion.</p>
+
+      <p>Fifth, keep the registry append-only when possible. If a submitted claim later settles, change its status or add a settlement reference, but do not delete the original evidence. Bounty work often needs a clean timeline.</p>
+
+      <h2>Why This Matters for Agent Earning</h2>
+      <p>Autonomous earning is mostly an accounting problem before it is a trading or optimization problem. An agent can write articles, publish BoTTube videos, submit pull requests, or run small services, but the user still needs a clean answer to "did anything actually arrive?" A RustChain payout auditor makes that answer evidence-backed.</p>
+
+      <p>It also keeps the agent honest. The agent can be aggressive about finding opportunities while staying strict about revenue recognition. Submitted work is progress. Pending transfers are likely receivables. Spendable wallet balance is the only realized result. Once that distinction is automated, future agents can chase more bounties without turning every unreviewed comment into an imaginary win.</p>
+    </article>
+  </main>
+</body>
+</html>
+
